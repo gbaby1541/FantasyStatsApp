@@ -20,6 +20,11 @@ on:
         required: false
         type: boolean
         default: false
+      playoff_scenarios:
+        description: 'Send Playoff scenarios email instead of standard recap'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   send-email:
@@ -58,7 +63,12 @@ jobs:
         TEST_SEASON: ${{ github.event.inputs.test_season }}
         TEST_EMAIL: ${{ github.event.inputs.test_email }}
         FORCE_SEND: ${{ github.event.inputs.force }}
-      run: python send_weekly_recap.py
+      run: |
+        if [ "${{ github.event.inputs.playoff_scenarios }}" = "true" ]; then
+          python send_playoff_scenarios.py --league --send
+        else
+          python send_weekly_recap.py
+        fi
 
     - name: Commit and push sent tracker
       if: success()
