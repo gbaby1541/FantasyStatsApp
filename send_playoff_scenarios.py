@@ -132,8 +132,10 @@ def current_seeds(wins, pf, h2h_w, h2h_g):
             group.sort(key=lambda t: pf[t], reverse=True)
         order.extend(group)
     top5 = order[:RECORD_SEEDS]
-    rest = sorted(order[RECORD_SEEDS:], key=lambda t: pf[t], reverse=True)
-    return top5 + rest  # index 5 = 6th seed (points)
+    outside = order[RECORD_SEEDS:]
+    sixth = max(outside, key=lambda t: pf[t])
+    rest = [t for t in outside if t != sixth]
+    return top5 + [sixth] + rest  # index 5 = 6th seed (points); 7-12 in standings order
 
 
 def analyze(names, wins, pf, h2h_w, h2h_g, remaining):
@@ -152,9 +154,11 @@ def analyze(names, wins, pf, h2h_w, h2h_g, remaining):
             hw[(win, lose)] = hw.get((win, lose), 0) + 1
             k = frozenset((h, a))
             hg[k] = hg.get(k, 0) + 1
+        br = {}
         wr = {}
         for t in teams:
             best, worst = rank_bounds(t, w, hw, hg)
+            br[t] = best
             wr[t] = worst
             r = res[t]
             r["best"] = min(r["best"], best)
@@ -162,7 +166,7 @@ def analyze(names, wins, pf, h2h_w, h2h_g, remaining):
             bw = r["by_wins"].setdefault(own[t], {"best": 99, "worst": 0})
             bw["best"] = min(bw["best"], best)
             bw["worst"] = max(bw["worst"], worst)
-        outcomes.append((own, wr))
+        outcomes.append((own, br, wr))
     return res, outcomes
 
 
@@ -181,13 +185,23 @@ def join_or(items):
     return ", ".join(items[:-1]) + f", OR {items[-1]}"
 
 
+def a_an(word):
+    return "an" if word and word[0].lower() in "aeiou" else "a"
+
+
+def join_and(items):
+    if len(items) == 1:
+        return items[0]
+    return ", ".join(items[:-1]) + f" &amp; {items[-1]}"
+
+
 def find_clinch_clauses(t, target, names, outcomes, games_left):
     """Return human-readable list of minimal clinch paths (self wins and/or rival losses)."""
-    if all(wr[t] <= target for _, wr in outcomes):
+    if all(wr[t] <= target for _, _, wr in outcomes):
         return []
     self_k = None
     for k in range(1, games_left + 1):
-        sub = [wr[t] <= target for ow, wr in outcomes if ow[t] >= k]
+        sub = [wr[t] <= target for ow, _, wr in outcomes if ow[t] >= k]
         if sub and all(sub):
             self_k = k
             break
@@ -200,7 +214,7 @@ def find_clinch_clauses(t, target, names, outcomes, games_left):
     max_k = (self_k - 1) if self_k is not None else games_left
     for k in range(max_k, -1, -1):
         # Evaluate strictly at ow[t] == k so conditions already implied by >= self_k are excluded
-        sub_out = [(ow, wr[t] <= target) for ow, wr in outcomes if ow[t] == k]
+        sub_out = [(ow, wr[t] <= target) for ow, _, wr in outcomes if ow[t] == k]
         if not sub_out or all(ok for _, ok in sub_out):
             continue
         failing = [ow for ow, ok in sub_out if not ok]
@@ -212,27 +226,26 @@ def find_clinch_clauses(t, target, names, outcomes, games_left):
             for m in range(1, games_left + 1):
                 matched = [ok for ow, ok in sub_out if (games_left - ow[r]) >= m]
                 if matched and all(matched):
-                    lbl = f"a {names[r]} loss" if m == 1 else f"{m} {names[r]} losses"
+                    lbl = f"{a_an(names[r])} {names[r]} loss" if m == 1 else f"{m} {names[r]} losses"
                     found.append(lbl)
                     if m == 1:
                         single_1.add(r)
                     break
 
-        # 2) Pairs or triples of rivals each losing at least 1 game
+        # 2) Pairs, triples, or quads of rivals each losing at least 1 game
         cand_rivals = [r for r in others if r not in single_1 and any(ow[r] == games_left for ow in failing)]
-        pair_hits = []
-        for comb in itertools.combinations(cand_rivals, 2):
-            matched = [ok for ow, ok in sub_out if all((games_left - ow[r]) >= 1 for r in comb)]
-            if matched and all(matched):
-                pair_hits.append(f"losses by {names[comb[0]]} &amp; {names[comb[1]]}")
-        found.extend(pair_hits)
-
-        if not found:
-            for comb in itertools.combinations(cand_rivals, 3):
+        for size in (2, 3, 4):
+            hits = []
+            for comb in itertools.combinations(cand_rivals, size):
                 matched = [ok for ow, ok in sub_out if all((games_left - ow[r]) >= 1 for r in comb)]
                 if matched and all(matched):
-                    found.append(f"losses by {names[comb[0]]}, {names[comb[1]]} &amp; {names[comb[2]]}")
+                    hits.append(f"losses by {join_and([names[r] for r in comb])}")
+            if hits:
+                found.extend(hits)
+                if size >= 3:
                     break
+            elif found:
+                break
 
         prefix = f"{k} win{'s' if k != 1 else ''} + " if k > 0 else ""
         for lbl in found[:3]:
@@ -241,7 +254,76 @@ def find_clinch_clauses(t, target, names, outcomes, games_left):
     return clauses
 
 
-def scenario_lines(t, r, games_left, names, outcomes):
+def find_tiebreak_clauses(t, target, names, outcomes, games_left, wins):
+    """Return minimal help needed (while winning out) to stay alive for top `target` via tiebreak."""
+    sub_out = [(ow, br[t] <= target) for ow, br, _ in outcomes if ow[t] == games_left]
+    if not sub_out or not any(ok for _, ok in sub_out):
+        return []
+    if all(ok for _, ok in sub_out):
+        return ["SELF"]
+
+    # Prefer referencing direct contenders (within games_left wins of t) over already-clinched/eliminated teams
+    others = sorted(
+        [o for o in names if o != t],
+        key=lambda o: (0 if wins[t] <= wins[o] <= wins[t] + games_left else 1, -wins[o]),
+    )
+    clauses = []
+    covered_masks = set()
+    single_1 = set()
+    # 1) Single rival losing m games
+    for r in others:
+        for m in range(1, games_left + 1):
+            idxs = frozenset(i for i, (ow, _) in enumerate(sub_out) if (games_left - ow[r]) >= m)
+            if idxs and all(sub_out[i][1] for i in idxs):
+                if idxs not in covered_masks:
+                    covered_masks.add(idxs)
+                    lbl = f"{a_an(names[r])} {names[r]} loss" if m == 1 else f"{m} {names[r]} losses"
+                    clauses.append(lbl)
+                if m == 1:
+                    single_1.add(r)
+                break
+
+    # 2) Single rival losing + another rival winning (e.g. to force a 3-way points tiebreak)
+    base_rate = sum(ok for _, ok in sub_out) / len(sub_out)
+    for r in others:
+        if r in single_1:
+            continue
+        r_idxs = [i for i, (ow, _) in enumerate(sub_out) if (games_left - ow[r]) >= 1]
+        if not r_idxs or not any(sub_out[i][1] for i in r_idxs) or all(sub_out[i][1] for i in r_idxs):
+            continue
+        if (sum(sub_out[i][1] for i in r_idxs) / len(r_idxs)) <= base_rate:
+            continue
+        win_helpers = []
+        for h in others:
+            if h == r or h in single_1:
+                continue
+            h_alone = [ok for ow, ok in sub_out if ow[h] >= 1]
+            if h_alone and all(h_alone):
+                continue
+            idxs = frozenset(i for i in r_idxs if sub_out[i][0][h] >= 1)
+            if idxs and all(sub_out[i][1] for i in idxs) and idxs not in covered_masks:
+                covered_masks.add(idxs)
+                win_helpers.append(names[h])
+        if win_helpers:
+            h_str = " or ".join(win_helpers)
+            clauses.append(f"{a_an(names[r])} {names[r]} loss + {a_an(win_helpers[0])} {h_str} win")
+
+    # 3) If still nothing, check pairs/triples of rival losses
+    if not clauses:
+        failing = [ow for ow, ok in sub_out if not ok]
+        cand_rivals = [r for r in others if r not in single_1 and any(ow[r] == games_left for ow in failing)]
+        for size in (2, 3):
+            for comb in itertools.combinations(cand_rivals, size):
+                matched = [ok for ow, ok in sub_out if all((games_left - ow[r]) >= 1 for r in comb)]
+                if matched and all(matched):
+                    clauses.append(f"losses by {join_and([names[r] for r in comb])}")
+            if clauses:
+                break
+
+    return clauses[:4]
+
+
+def scenario_lines(t, r, games_left, names, outcomes, wins):
     lines = []
     if r["worst"] <= BYES:
         lines.append("Has clinched a first-round bye.")
@@ -268,11 +350,20 @@ def scenario_lines(t, r, games_left, names, outcomes):
         return "POINTS", ["Can no longer finish top 5 by record. Only path is the 6th seed (points)."]
     status = "ALIVE"
     clauses = find_clinch_clauses(t, RECORD_SEEDS, names, outcomes, games_left)
+    win_lbl = "a win" if games_left == 1 else f"winning out ({games_left}-0)"
     if clauses:
-        lines.append(f"Clinches a top-5 spot with {join_or(clauses)}.")
-    else:
-        bw = r["by_wins"].get(games_left)
-        if bw and bw["best"] <= RECORD_SEEDS:
+        lines.append(f"Clinches a top-5 spot outright with {join_or(clauses)}.")
+    # Show tiebreak-based paths if winning out alone does not clinch outright
+    bw_all = r["by_wins"].get(games_left)
+    if bw_all and bw_all["best"] <= RECORD_SEEDS and bw_all["worst"] > RECORD_SEEDS:
+        tb_clauses = find_tiebreak_clauses(t, RECORD_SEEDS, names, outcomes, games_left, wins)
+        if tb_clauses == ["SELF"]:
+            lines.append(f"With {win_lbl}, they are guaranteed at least a points tiebreak for a top-5 spot.")
+        elif tb_clauses:
+            joined = join_or([f"{win_lbl} + {c}" for c in tb_clauses])
+            prefix = "Also stays" if clauses else "Stays"
+            lines.append(f"{prefix} alive for top 5 (via points tiebreak) with {joined}.")
+        elif not clauses:
             lines.append(f"Winning out ({games_left}-0) keeps them alive, but they need help or a points tiebreak.")
     for k in range(games_left - 1, -1, -1):
         bw = r["by_wins"].get(k)
@@ -305,16 +396,18 @@ def build_html(stats, week, games_left, names, wins, losses, pf, seeds, res, rem
     rows = ""
     for t in seeds:
         s = seed_of[t]
-        status, lines = scenario_lines(t, res[t], games_left, names, outcomes)
+        status, lines = scenario_lines(t, res[t], games_left, names, outcomes, wins)
         if s == PLAYOFF_TEAMS:
-            runner = seeds[PLAYOFF_TEAMS] if len(seeds) > PLAYOFF_TEAMS else None
+            outside_after_6 = seeds[PLAYOFF_TEAMS:]
+            runner = max(outside_after_6, key=lambda x: pf[x]) if outside_after_6 else None
             if runner is not None:
                 lines.append(f"Holds the points-based 6th seed, <strong>{pf[t] - pf[runner]:.2f}</strong> pts ahead of {names[runner]}.")
         elif s > PLAYOFF_TEAMS:
+            span = "in the final week" if games_left == 1 else f"over the final {games_left} weeks"
             if status == "POINTS":
-                lines.append(f"Needs to outscore <strong>{names[sixth]}</strong> by <strong>{sixth_pf - pf[t]:.2f}</strong>+ pts over the final {games_left} weeks to pass them for the 6th seed.")
+                lines.append(f"Needs to outscore <strong>{names[sixth]}</strong> by <strong>{sixth_pf - pf[t]:.2f}</strong>+ pts {span} to pass them for the 6th seed.")
             else:
-                lines.append(f"Needs to outscore <strong>{names[sixth]}</strong> by <strong>{sixth_pf - pf[t]:.2f}</strong>+ pts over the final {games_left} weeks to steal the 6th seed (if still outside the top 5).")
+                lines.append(f"Needs to outscore <strong>{names[sixth]}</strong> by <strong>{sixth_pf - pf[t]:.2f}</strong>+ pts {span} to steal the 6th seed (if still outside the top 5).")
         elif status not in ("BYE", "CLINCHED"):
             lines.append(f"Fallback: {pf[t] - sixth_pf:+.2f} pts vs. current 6th seed ({names[sixth]}) if they drop out of the top 5.")
         color, label = BADGE[status]
@@ -343,14 +436,16 @@ def build_html(stats, week, games_left, names, wins, losses, pf, seeds, res, rem
 
     pr_leader = swr.build_power_rankings_leader_card(stats)
     pr_table = swr.build_power_rankings_table_card(stats)
+    heading = "Final Week Playoff Scenarios" if games_left == 1 else "Playoff Scenarios"
+    page_title = "Final week playoff scenarios" if games_left == 1 else "Playoff scenarios"
 
     return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Playoff scenarios</title></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>{page_title}</title></head>
 <body style="background-color:#1e1f24;margin:0;padding:25px 12px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
   <div style="max-width:600px;margin:0 auto;">
     <div style="text-align:center;margin-bottom:24px;padding:10px 0;">
-      <div style="color:#d6a75c;font-size:11px;font-weight:800;letter-spacing:3px;text-transform:uppercase;margin-bottom:8px;">LEAGUE DISPATCH &bull; AFTER WEEK {week} &bull; {games_left} WEEKS LEFT</div>
-      <h1 style="color:#ffffff;font-size:26px;font-weight:800;margin:0 0 16px 0;">Playoff Scenarios</h1>
+      <div style="color:#d6a75c;font-size:11px;font-weight:800;letter-spacing:3px;text-transform:uppercase;margin-bottom:8px;">LEAGUE DISPATCH &bull; AFTER WEEK {week} &bull; {games_left} WEEK{'S' if games_left != 1 else ''} LEFT</div>
+      <h1 style="color:#ffffff;font-size:26px;font-weight:800;margin:0 0 16px 0;">{heading}</h1>
       <a href="https://gbaby1541.github.io/FantasyStatsApp/" style="display:inline-block;padding:11px 22px;background-color:#2ea043;color:#ffffff;text-decoration:none;font-weight:700;border-radius:8px;font-size:13px;">Open Fantasy Companion App &rarr;</a>
     </div>
 
@@ -380,7 +475,7 @@ def main():
     seeds = current_seeds(wins, pf, h2h_w, h2h_g)
     res, outcomes = analyze(names, wins, pf, h2h_w, h2h_g, remaining)
     for i, t in enumerate(seeds):
-        status, lines = scenario_lines(t, res[t], games_left, names, outcomes)
+        status, lines = scenario_lines(t, res[t], games_left, names, outcomes, wins)
         print(f"{i+1:>2}. {names[t]:<10} {fmt_record(wins[t], losses[t]):<6} {pf[t]:8.2f}  best={res[t]['best']} worst={res[t]['worst']} {status} | {' / '.join(lines)}")
     html = build_html(stats, week, games_left, names, wins, losses, pf, seeds, res, remaining, outcomes)
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "playoff_scenarios_preview.html")
@@ -388,7 +483,8 @@ def main():
         f.write(html)
     print(f"Preview written to {out}")
     if "--send" in sys.argv:
-        swr.send_email("Playoff scenarios", html)
+        subject = "Final week playoff scenarios" if games_left == 1 else "Playoff scenarios"
+        swr.send_email(subject, html)
 
 
 if __name__ == "__main__":
