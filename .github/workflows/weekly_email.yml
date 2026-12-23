@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: false
+      semifinals_preview:
+        description: 'Send Round 1 Playoff Recap & Semifinals Preview email'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   send-email:
@@ -69,7 +74,9 @@ jobs:
         TEST_EMAIL: ${{ github.event.inputs.test_email }}
         FORCE_SEND: ${{ github.event.inputs.force }}
       run: |
-        if [ "${{ github.event.inputs.playoff_preview }}" = "true" ]; then
+        if [ "${{ github.event.inputs.semifinals_preview }}" = "true" ]; then
+          python send_semifinals_preview.py --league --send
+        elif [ "${{ github.event.inputs.playoff_preview }}" = "true" ]; then
           python send_playoff_preview.py --league --send
         elif [ "${{ github.event.inputs.playoff_scenarios }}" = "true" ]; then
           python send_playoff_scenarios.py --league --send
