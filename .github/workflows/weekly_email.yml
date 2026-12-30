@@ -35,6 +35,11 @@ on:
         required: false
         type: boolean
         default: false
+      semifinals_recap:
+        description: 'Send Semifinals recap/Season accolades email'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   send-email:
@@ -74,7 +79,9 @@ jobs:
         TEST_EMAIL: ${{ github.event.inputs.test_email }}
         FORCE_SEND: ${{ github.event.inputs.force }}
       run: |
-        if [ "${{ github.event.inputs.semifinals_preview }}" = "true" ]; then
+        if [ "${{ github.event.inputs.semifinals_recap }}" = "true" ]; then
+          python send_semifinals_recap.py --league --send
+        elif [ "${{ github.event.inputs.semifinals_preview }}" = "true" ]; then
           python send_semifinals_preview.py --league --send
         elif [ "${{ github.event.inputs.playoff_preview }}" = "true" ]; then
           python send_playoff_preview.py --league --send
